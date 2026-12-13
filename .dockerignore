@@ -1,0 +1,10 @@
+.git
+.github
+.env
+library
+postgres
+model-cache
+README.md
+examples
+docker-compose*.yaml
+docker-compose*.yml

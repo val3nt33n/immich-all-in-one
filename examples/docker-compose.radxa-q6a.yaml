@@ -1,0 +1,34 @@
+# Example configuration for Radxa Dragon Q6A / Qualcomm QCS6490 (linux/arm64)
+# Uses the native linux/arm64 image with ONNX Runtime NEON/SIMD + libmimalloc.
+# See README.md for notes on QCS6490 Adreno 643, Hexagon V68, and Venus V4L2 M2M.
+
+name: immich
+
+services:
+  immich:
+    container_name: immich
+    image: ghcr.io/val3nt33n/immich-all-in-one:${IMMICH_AIO_VERSION:-latest}
+    ports:
+      - "${IMMICH_PORT:-2283}:2283"
+    volumes:
+      - ${UPLOAD_LOCATION:-./library}:/data
+      - ${DB_DATA_LOCATION:-./postgres}:/var/lib/postgresql/data
+      - model-cache:/cache
+      - /etc/localtime:/etc/localtime:ro
+    environment:
+      TZ: ${TZ:-Etc/UTC}
+      DB_PASSWORD: ${DB_PASSWORD:-postgres}
+      DB_USERNAME: ${DB_USERNAME:-postgres}
+      DB_DATABASE_NAME: ${DB_DATABASE_NAME:-immich}
+      DB_STORAGE_TYPE: ${DB_STORAGE_TYPE:-SSD}
+      MACHINE_LEARNING_MODEL_REVISION: v2
+      # Tuned for QCS6490's 4x Cortex-A78 performance cores + 4x Cortex-A55 efficiency cores
+      MACHINE_LEARNING_REQUEST_THREADS: 4
+    shm_size: 256mb
+    stop_grace_period: 30s
+    restart: always
+    healthcheck:
+      disable: false
+
+volumes:
+  model-cache:

@@ -1,0 +1,6 @@
+.env
+library/
+postgres/
+model-cache/
+*.log
+.DS_Store

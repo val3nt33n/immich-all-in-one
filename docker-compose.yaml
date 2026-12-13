@@ -1,0 +1,35 @@
+name: immich
+
+services:
+  immich:
+    container_name: immich
+    image: ghcr.io/val3nt33n/immich-all-in-one:${IMMICH_AIO_VERSION:-latest}
+    # Uncomment below to build locally instead of pulling from GHCR:
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
+    ports:
+      - "${IMMICH_PORT:-2283}:2283"
+    volumes:
+      # Photo and video library
+      - ${UPLOAD_LOCATION:-./library}:/data
+      # PostgreSQL database storage (must be on local storage, NOT NFS/SMB)
+      - ${DB_DATA_LOCATION:-./postgres}:/var/lib/postgresql/data
+      # Machine learning model & OpenVINO JIT cache
+      - model-cache:/cache
+      - /etc/localtime:/etc/localtime:ro
+    env_file:
+      - path: .env
+        required: false
+    # Uncomment on Intel hosts (e.g. Intel Twin Lake N150) to enable
+    # QuickSync/VA-API video transcoding AND OpenVINO GPU machine learning:
+    # devices:
+    #   - /dev/dri:/dev/dri
+    shm_size: 256mb
+    stop_grace_period: 30s
+    restart: always
+    healthcheck:
+      disable: false
+
+volumes:
+  model-cache:

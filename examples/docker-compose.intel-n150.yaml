@@ -1,0 +1,35 @@
+# Example configuration for Intel Twin Lake N150 (linux/amd64)
+# Enables:
+#   - Video transcoding: Intel QuickSync (QSV) / VA-API + OpenCL HDR->SDR tone mapping
+#   - Machine Learning:  Intel OpenVINO on the integrated Xe-LP GPU (auto-falls back to CPU)
+
+name: immich
+
+services:
+  immich:
+    container_name: immich
+    image: ghcr.io/val3nt33n/immich-all-in-one:${IMMICH_AIO_VERSION:-latest}
+    ports:
+      - "${IMMICH_PORT:-2283}:2283"
+    volumes:
+      - ${UPLOAD_LOCATION:-./library}:/data
+      - ${DB_DATA_LOCATION:-./postgres}:/var/lib/postgresql/data
+      - model-cache:/cache
+      - /etc/localtime:/etc/localtime:ro
+    devices:
+      - /dev/dri:/dev/dri
+    environment:
+      TZ: ${TZ:-Etc/UTC}
+      DB_PASSWORD: ${DB_PASSWORD:-postgres}
+      DB_USERNAME: ${DB_USERNAME:-postgres}
+      DB_DATABASE_NAME: ${DB_DATABASE_NAME:-immich}
+      DB_STORAGE_TYPE: ${DB_STORAGE_TYPE:-SSD}
+      MACHINE_LEARNING_MODEL_REVISION: v2
+    shm_size: 256mb
+    stop_grace_period: 30s
+    restart: always
+    healthcheck:
+      disable: false
+
+volumes:
+  model-cache:

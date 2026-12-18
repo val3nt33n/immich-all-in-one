@@ -7,37 +7,160 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    # Weekly rebuild (Sunday 06:00 UTC) to pick up upstream Immich v3 updates
+    # Weekly rebuild every Sunday at 06:00 UTC to automatically pick up
+    # upstream Immich, Machine Learning, Valkey, PostgreSQL/VectorChord, and OS updates
     - cron: "0 6 * * 0"
   workflow_dispatch:
     inputs:
       immich_version:
-        description: "Upstream Immich server tag (e.g. v3, v3.4.2)"
+        description: "Upstream Immich server tag (e.g. release, v3, v3.4.3)"
         required: false
-        default: "v3"
+        default: "release"
       immich_ml_version:
-        description: "Upstream Immich ML tag (e.g. v3)"
+        description: "Upstream Immich ML tag (defaults to immich_version)"
         required: false
-        default: "v3"
+        default: ""
       pg_major:
         description: "PostgreSQL major version"
         required: false
         default: "17"
       vectorchord_version:
-        description: "VectorChord release version"
+        description: "VectorChord release version (leave empty to auto-detect from immich-app/base-images)"
         required: false
-        default: "1.5.0"
+        default: ""
+      no_cache:
+        description: "Disable Docker layer cache (force fresh apt/upstream build)"
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   REGISTRY: ghcr.io
-  IMMICH_VERSION: ${{ github.event.inputs.immich_version || 'v3' }}
-  IMMICH_ML_VERSION: ${{ github.event.inputs.immich_ml_version || 'v3' }}
-  PG_MAJOR: ${{ github.event.inputs.pg_major || '17' }}
-  VECTORCHORD_VERSION: ${{ github.event.inputs.vectorchord_version || '1.5.0' }}
+  VALKEY_VERSION: "9"
+  DEFAULT_VECTORCHORD_VERSION: "1.5.0"
 
 jobs:
+  resolve:
+    name: Resolve Upstream Versions
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      immich_version: ${{ steps.upstream.outputs.immich_version }}
+      immich_ml_version: ${{ steps.upstream.outputs.immich_ml_version }}
+      immich_resolved_version: ${{ steps.upstream.outputs.immich_resolved_version }}
+      immich_major_tag: ${{ steps.upstream.outputs.immich_major_tag }}
+      pg_major: ${{ steps.upstream.outputs.pg_major }}
+      vectorchord_version: ${{ steps.upstream.outputs.vectorchord_version }}
+      upstream_fingerprint: ${{ steps.upstream.outputs.upstream_fingerprint }}
+      no_cache: ${{ steps.upstream.outputs.no_cache }}
+
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve latest upstream versions and digests
+        id: upstream
+        run: |
+          set -euo pipefail
+
+          IMMICH_VER="${{ github.event.inputs.immich_version }}"
+          IMMICH_VER="${IMMICH_VER:-release}"
+
+          IMMICH_ML_VER="${{ github.event.inputs.immich_ml_version }}"
+          IMMICH_ML_VER="${IMMICH_ML_VER:-${IMMICH_VER}}"
+
+          PG_MAJOR="${{ github.event.inputs.pg_major }}"
+          PG_MAJOR="${PG_MAJOR:-17}"
+
+          # Resolve exact upstream Immich semver from the image OCI annotation
+          SERVER_RAW="$(docker buildx imagetools inspect "ghcr.io/immich-app/immich-server:${IMMICH_VER}" --raw)"
+          RESOLVED_VER="$(jq -r '.annotations["org.opencontainers.image.version"] // empty' <<< "$SERVER_RAW")"
+          if [[ -z "$RESOLVED_VER" ]]; then
+            RESOLVED_VER="$(curl -fsSL https://api.github.com/repos/immich-app/immich/releases/latest | jq -r '.tag_name // empty' || true)"
+          fi
+
+          MAJOR_TAG=""
+          if [[ "$RESOLVED_VER" =~ ^(v[0-9]+)\. ]]; then
+            MAJOR_TAG="${BASH_REMATCH[1]}"
+          fi
+
+          # Auto-detect latest VectorChord version from immich-app/base-images unless explicitly provided
+          VCHORD_VER="${{ github.event.inputs.vectorchord_version }}"
+          if [[ -z "$VCHORD_VER" ]]; then
+            DETECTED_VC="$(curl -fsSL https://raw.githubusercontent.com/immich-app/base-images/main/postgres/versions.yaml \
+              | grep -oE '&vectorchord[[:space:]]+"[^"]+"' | head -n1 | sed -E 's/.*"([^"]+)"/\1/' || true)"
+            if [[ -n "$DETECTED_VC" ]] && docker buildx imagetools inspect "ghcr.io/immich-app/postgres:${PG_MAJOR}-vectorchord${DETECTED_VC}" >/dev/null 2>&1; then
+              VCHORD_VER="$DETECTED_VC"
+            else
+              VCHORD_VER="${DEFAULT_VECTORCHORD_VERSION}"
+            fi
+          fi
+
+          # Verify ML images exist for both architectures (fallback to major tag if a patch release didn't rebuild ML)
+          if ! docker buildx imagetools inspect "ghcr.io/immich-app/immich-machine-learning:${IMMICH_ML_VER}-openvino" >/dev/null 2>&1; then
+            if [[ -n "$MAJOR_TAG" ]] && docker buildx imagetools inspect "ghcr.io/immich-app/immich-machine-learning:${MAJOR_TAG}-openvino" >/dev/null 2>&1; then
+              echo "::notice::Falling back IMMICH_ML_VERSION from ${IMMICH_ML_VER} to ${MAJOR_TAG}"
+              IMMICH_ML_VER="${MAJOR_TAG}"
+            fi
+          fi
+
+          # Compute combined digest fingerprint of all upstream base images
+          D_SERVER="$(docker buildx imagetools inspect "ghcr.io/immich-app/immich-server:${IMMICH_VER}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          D_ML_CPU="$(docker buildx imagetools inspect "ghcr.io/immich-app/immich-machine-learning:${IMMICH_ML_VER}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          D_ML_OV="$(docker buildx imagetools inspect "ghcr.io/immich-app/immich-machine-learning:${IMMICH_ML_VER}-openvino" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          D_VALKEY="$(docker buildx imagetools inspect "docker.io/valkey/valkey:${VALKEY_VERSION}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          D_PG="$(docker buildx imagetools inspect "ghcr.io/immich-app/postgres:${PG_MAJOR}-vectorchord${VCHORD_VER}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+
+          FINGERPRINT="$(printf '%s\n%s\n%s\n%s\n%s\n' "$D_SERVER" "$D_ML_CPU" "$D_ML_OV" "$D_VALKEY" "$D_PG" | sha256sum | awk '{print $1}')"
+
+          # Scheduled weekly builds disable layer cache so Debian/PGDG security patches are also picked up
+          NO_CACHE="false"
+          if [[ "${{ github.event_name }}" == "schedule" || "${{ github.event.inputs.no_cache }}" == "true" ]]; then
+            NO_CACHE="true"
+          fi
+
+          {
+            echo "immich_version=${IMMICH_VER}"
+            echo "immich_ml_version=${IMMICH_ML_VER}"
+            echo "immich_resolved_version=${RESOLVED_VER}"
+            echo "immich_major_tag=${MAJOR_TAG}"
+            echo "pg_major=${PG_MAJOR}"
+            echo "vectorchord_version=${VCHORD_VER}"
+            echo "upstream_fingerprint=${FINGERPRINT}"
+            echo "no_cache=${NO_CACHE}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Resolved Upstream Versions"
+            echo ""
+            echo "| Component | Tag / Version | Digest |"
+            echo "| --- | --- | --- |"
+            echo "| Immich Server | \`${IMMICH_VER}\` (${RESOLVED_VER:-unknown}) | \`${D_SERVER}\` |"
+            echo "| Immich ML (arm64/cpu) | \`${IMMICH_ML_VER}\` | \`${D_ML_CPU}\` |"
+            echo "| Immich ML (amd64/openvino) | \`${IMMICH_ML_VER}-openvino\` | \`${D_ML_OV}\` |"
+            echo "| Valkey | \`${VALKEY_VERSION}\` | \`${D_VALKEY}\` |"
+            echo "| PostgreSQL / VectorChord | \`${PG_MAJOR}-vectorchord${VCHORD_VER}\` | \`${D_PG}\` |"
+            echo ""
+            echo "- **No-cache rebuild:** \`${NO_CACHE}\`"
+            echo "- **Upstream fingerprint:** \`${FINGERPRINT}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   build:
     name: Build (${{ matrix.platform }})
+    needs: resolve
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -78,18 +201,23 @@ jobs:
         with:
           context: .
           platforms: ${{ matrix.platform }}
+          pull: true
+          no-cache: ${{ needs.resolve.outputs.no_cache == 'true' }}
           push: ${{ github.event_name != 'pull_request' }}
           outputs: ${{ github.event_name != 'pull_request' && format('type=image,name={0}/{1},push-by-digest=true,name-canonical=true,push=true', env.REGISTRY, steps.repo.outputs.name) || 'type=docker' }}
           build-args: |
-            IMMICH_VERSION=${{ env.IMMICH_VERSION }}
-            IMMICH_ML_VERSION=${{ env.IMMICH_ML_VERSION }}
-            PG_MAJOR=${{ env.PG_MAJOR }}
-            VECTORCHORD_VERSION=${{ env.VECTORCHORD_VERSION }}
+            IMMICH_VERSION=${{ needs.resolve.outputs.immich_version }}
+            IMMICH_ML_VERSION=${{ needs.resolve.outputs.immich_ml_version }}
+            VALKEY_VERSION=${{ env.VALKEY_VERSION }}
+            PG_MAJOR=${{ needs.resolve.outputs.pg_major }}
+            VECTORCHORD_VERSION=${{ needs.resolve.outputs.vectorchord_version }}
           cache-from: type=gha,scope=immich-aio-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=immich-aio-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.description=All-in-one Immich container (Server + ML + Valkey + PostgreSQL/VectorChord)
+            org.opencontainers.image.version=${{ needs.resolve.outputs.immich_resolved_version || needs.resolve.outputs.immich_version }}
+            io.immich-aio.upstream-fingerprint=${{ needs.resolve.outputs.upstream_fingerprint }}
 
       - name: Export digest
         if: github.event_name != 'pull_request'
@@ -109,7 +237,7 @@ jobs:
 
   merge:
     name: Create Multi-Arch Manifest
-    needs: build
+    needs: [resolve, build]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     permissions:
@@ -146,7 +274,8 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ steps.repo.outputs.name }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=${{ env.IMMICH_VERSION }},enable={{is_default_branch}}
+            type=raw,value=${{ needs.resolve.outputs.immich_major_tag }},enable=${{ needs.resolve.outputs.immich_major_tag != '' && (github.ref_name == 'main' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+            type=raw,value=${{ needs.resolve.outputs.immich_resolved_version }},enable=${{ needs.resolve.outputs.immich_resolved_version != '' && (github.ref_name == 'main' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
             type=semver,pattern={{version}}
             type=sha,prefix=sha-
 

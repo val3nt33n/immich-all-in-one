@@ -153,6 +153,23 @@ docker build \
 docker build --build-arg ML_VARIANT_AMD64= -t immich-all-in-one:cpu .
 ```
 
+## Automated Weekly Rebuilds
+
+The [GitHub Actions workflow](.github/workflows/build.yml) runs automatically **every Sunday at 06:00 UTC** (`cron: "0 6 * * 0"`), as well as on pushes to `main` and manual triggers (`workflow_dispatch`):
+
+- Dynamically resolves the latest stable upstream **Immich** release (`release`), **Machine Learning** (`amd64` OpenVINO + `arm64` CPU), **Valkey 9**, and **VectorChord** (from `immich-app/base-images/postgres/versions.yaml`).
+- Builds natively for `linux/amd64` and `linux/arm64` with `pull: true` (and `no-cache: true` on scheduled runs so Debian/PostgreSQL security patches are included).
+- Publishes multi-arch tags to `ghcr.io/val3nt33n/immich-all-in-one`:
+  - `:latest` — latest stable build
+  - `:v3` (major track) — tracks the resolved upstream Immich major version
+  - `:v3.4.3` (exact upstream release) — pinned tag matching the bundled Immich version
+
+To pull a new weekly build on your host:
+
+```bash
+docker compose pull && docker compose up -d
+```
+
 ## Useful Commands
 
 ```bash

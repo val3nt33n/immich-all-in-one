@@ -1,10 +1,11 @@
 # syntax=docker/dockerfile:1
 
-ARG IMMICH_VERSION=v3
+ARG IMMICH_VERSION=release
 ARG IMMICH_ML_VERSION=${IMMICH_VERSION}
 ARG VALKEY_VERSION=9
-ARG PG_MAJOR=17
+ARG PG_MAJOR=19
 ARG VECTORCHORD_VERSION=1.5.0
+ARG UPGRADABLE_MAJORS="14 15 16 17 18"
 
 # Architecture-specific Machine Learning variants:
 # - amd64 (e.g., Intel Twin Lake N150): OpenVINO iGPU acceleration with automatic CPU fallback
@@ -19,11 +20,15 @@ FROM ml-${TARGETARCH} AS ml
 FROM docker.io/valkey/valkey:${VALKEY_VERSION} AS valkey
 
 FROM ghcr.io/immich-app/postgres:${PG_MAJOR}-vectorchord${VECTORCHORD_VERSION} AS postgres-vchord
+FROM ghcr.io/immich-app/postgres:${PG_MAJOR}-vectorchord${VECTORCHORD_VERSION}-upgrade AS postgres-vchord-upgrade
 
-FROM ghcr.io/immich-app/immich-server:${IMMICH_VERSION}
+# =============================================================================
+# Shared base: Immich Server + ML + Valkey + PostgreSQL ${PG_MAJOR} (no upgrade)
+# =============================================================================
+FROM ghcr.io/immich-app/immich-server:${IMMICH_VERSION} AS base-pg
 
 ARG TARGETARCH
-ARG PG_MAJOR=17
+ARG PG_MAJOR=19
 ARG ML_VARIANT_AMD64=-openvino
 ARG ML_VARIANT_ARM64=
 ARG DEBIAN_FRONTEND=noninteractive
@@ -42,14 +47,13 @@ ENV PG_MAJOR=${PG_MAJOR} \
     IMMICH_PORT=2283 \
     IMMICH_ML_PORT=3003 \
     MACHINE_LEARNING_CACHE_FOLDER=/cache \
-    MACHINE_LEARNING_MODEL_REVISION=v2 \
     IMMICH_DISABLE_ML=false \
     IMMICH_AIO_TARGETARCH=${TARGETARCH} \
     IMMICH_AIO_ML_VARIANT_AMD64=${ML_VARIANT_AMD64} \
     IMMICH_AIO_ML_VARIANT_ARM64=${ML_VARIANT_ARM64} \
     PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:/usr/local/bin:${PATH}"
 
-# 1. Install PostgreSQL + pgvector + runtime dependencies (all Debian 13 Trixie)
+# 1. Install PostgreSQL ${PG_MAJOR} + runtime dependencies (all Debian 13 Trixie)
 RUN set -eux; \
     # Base immich-server removes ca-certificates; install it first so the HTTPS PGDG repo refreshes cleanly
     apt-get update -o Acquire::https::Verify-Peer=false; \
@@ -70,7 +74,7 @@ RUN set -eux; \
     locale-gen; \
     # Remove default Debian cluster created during apt install so PGDATA stays clean
     pg_dropcluster --stop "${PG_MAJOR}" main || true; \
-    rm -rf /var/lib/postgresql/data /var/lib/postgresql/"${PG_MAJOR}"; \
+    rm -rf /var/lib/postgresql/data "/var/lib/postgresql/${PG_MAJOR}"; \
     mkdir -p /var/lib/postgresql/data /var/run/postgresql /etc/postgresql /var/postgresql-conf-tpl; \
     chown -R postgres:postgres /var/lib/postgresql /var/run/postgresql; \
     chmod 1777 /etc/postgresql /var/run/postgresql; \
@@ -122,3 +126,50 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=5 \
 
 ENTRYPOINT ["tini", "--", "/usr/local/bin/immich-aio-entrypoint.sh"]
 CMD []
+
+# =============================================================================
+# Intermediary upgrade target (--target upgrade):
+# Adds PostgreSQL 14-18 server binaries + extensions + major-upgrade.sh to
+# automatically upgrade an existing PG 14-18 cluster to PG ${PG_MAJOR} in-place.
+# =============================================================================
+FROM base-pg AS upgrade
+
+ARG PG_MAJOR=19
+ARG UPGRADABLE_MAJORS="14 15 16 17 18"
+ARG DEBIAN_FRONTEND=noninteractive
+
+# Install older PostgreSQL server packages natively on Debian 13 Trixie for pg_upgrade
+RUN set -eux; \
+    apt-get update; \
+    pkgs=""; \
+    for major in ${UPGRADABLE_MAJORS}; do \
+      pkgs="${pkgs} postgresql-${major}"; \
+    done; \
+    apt-get install -y --no-install-recommends ${pkgs}; \
+    for major in ${UPGRADABLE_MAJORS}; do \
+      pg_dropcluster --stop "${major}" main || true; \
+      rm -rf "/var/lib/postgresql/${major}"; \
+    done; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/*
+
+# Copy matching VectorChord & pgvector binaries for PG 14-18 from Immich's official -upgrade image
+# so pg_upgrade can start the old cluster and cleanly drop vchord/vectors before transferring data
+RUN --mount=type=bind,from=postgres-vchord-upgrade,source=/usr/lib/postgresql,target=/mnt/pg-lib \
+    --mount=type=bind,from=postgres-vchord-upgrade,source=/usr/share/postgresql,target=/mnt/pg-share \
+    set -eux; \
+    for major in ${UPGRADABLE_MAJORS}; do \
+      cp -a "/mnt/pg-lib/${major}/lib/vchord.so" "/usr/lib/postgresql/${major}/lib/vchord.so"; \
+      cp -a "/mnt/pg-share/${major}/extension"/vchord* "/usr/share/postgresql/${major}/extension/"; \
+      cp -a "/mnt/pg-lib/${major}/lib/vector.so" "/usr/lib/postgresql/${major}/lib/vector.so"; \
+      cp -a "/mnt/pg-share/${major}/extension"/vector* "/usr/share/postgresql/${major}/extension/"; \
+    done
+
+COPY scripts/major-upgrade.sh /usr/local/bin/major-upgrade.sh
+RUN chmod +x /usr/local/bin/major-upgrade.sh
+
+# =============================================================================
+# Default production target (standard):
+# Slim PostgreSQL ${PG_MAJOR} image without older upgrade binaries.
+# =============================================================================
+FROM base-pg AS standard

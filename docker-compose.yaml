@@ -15,7 +15,7 @@ services:
       - ${UPLOAD_LOCATION:-./library}:/data
       # PostgreSQL database storage (must be on local storage, NOT NFS/SMB)
       - ${DB_DATA_LOCATION:-./postgres}:/var/lib/postgresql/data
-      # Machine learning model & OpenVINO JIT cache
+      # Shared cache for Immich v4 server (e.g. geodata) and ML models / OpenVINO JIT cache
       - model-cache:/cache
       - /etc/localtime:/etc/localtime:ro
     env_file:

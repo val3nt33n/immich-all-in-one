@@ -1,0 +1,216 @@
+name: Build and Publish Intermediary PG Upgrade Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      immich_version:
+        description: "Upstream Immich server tag (e.g. release, v4.0.0)"
+        required: false
+        default: "release"
+      immich_ml_version:
+        description: "Upstream Immich ML tag (defaults to immich_version)"
+        required: false
+        default: ""
+      pg_major:
+        description: "Target PostgreSQL major version"
+        required: false
+        default: "19"
+      vectorchord_version:
+        description: "VectorChord release version"
+        required: false
+        default: "1.5.0"
+      upgradable_majors:
+        description: "Space-separated older PostgreSQL major versions supported for upgrade"
+        required: false
+        default: "14 15 16 17 18"
+
+env:
+  REGISTRY: ghcr.io
+  VALKEY_VERSION: "9"
+
+jobs:
+  resolve:
+    name: Resolve Upstream Versions
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      immich_version: ${{ steps.upstream.outputs.immich_version }}
+      immich_ml_version: ${{ steps.upstream.outputs.immich_ml_version }}
+      immich_resolved_version: ${{ steps.upstream.outputs.immich_resolved_version }}
+      immich_major_tag: ${{ steps.upstream.outputs.immich_major_tag }}
+      pg_major: ${{ steps.upstream.outputs.pg_major }}
+      vectorchord_version: ${{ steps.upstream.outputs.vectorchord_version }}
+      upgradable_majors: ${{ steps.upstream.outputs.upgradable_majors }}
+
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve versions
+        id: upstream
+        run: |
+          set -euo pipefail
+          IMMICH_VER="${{ github.event.inputs.immich_version }}"
+          IMMICH_VER="${IMMICH_VER:-release}"
+          IMMICH_ML_VER="${{ github.event.inputs.immich_ml_version }}"
+          IMMICH_ML_VER="${IMMICH_ML_VER:-${IMMICH_VER}}"
+          PG_MAJOR="${{ github.event.inputs.pg_major }}"
+          PG_MAJOR="${PG_MAJOR:-19}"
+          VCHORD_VER="${{ github.event.inputs.vectorchord_version }}"
+          VCHORD_VER="${VCHORD_VER:-1.5.0}"
+          UPGRADABLE_MAJORS="${{ github.event.inputs.upgradable_majors }}"
+          UPGRADABLE_MAJORS="${UPGRADABLE_MAJORS:-14 15 16 17 18}"
+
+          SERVER_RAW="$(docker buildx imagetools inspect "ghcr.io/immich-app/immich-server:${IMMICH_VER}" --raw)"
+          RESOLVED_VER="$(jq -r '.annotations["org.opencontainers.image.version"] // empty' <<< "$SERVER_RAW")"
+          MAJOR_TAG=""
+          if [[ "$RESOLVED_VER" =~ ^(v[0-9]+)\. ]]; then
+            MAJOR_TAG="${BASH_REMATCH[1]}"
+          fi
+
+          {
+            echo "immich_version=${IMMICH_VER}"
+            echo "immich_ml_version=${IMMICH_ML_VER}"
+            echo "immich_resolved_version=${RESOLVED_VER}"
+            echo "immich_major_tag=${MAJOR_TAG}"
+            echo "pg_major=${PG_MAJOR}"
+            echo "vectorchord_version=${VCHORD_VER}"
+            echo "upgradable_majors=${UPGRADABLE_MAJORS}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build Upgrade Image (${{ matrix.platform }})
+    needs: resolve
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Lowercase image repository name
+        id: repo
+        run: echo "name=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push upgrade image (${{ matrix.platform }})
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: upgrade
+          platforms: ${{ matrix.platform }}
+          pull: true
+          push: true
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ steps.repo.outputs.name }},push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            IMMICH_VERSION=${{ needs.resolve.outputs.immich_version }}
+            IMMICH_ML_VERSION=${{ needs.resolve.outputs.immich_ml_version }}
+            VALKEY_VERSION=${{ env.VALKEY_VERSION }}
+            PG_MAJOR=${{ needs.resolve.outputs.pg_major }}
+            VECTORCHORD_VERSION=${{ needs.resolve.outputs.vectorchord_version }}
+            UPGRADABLE_MAJORS=${{ needs.resolve.outputs.upgradable_majors }}
+          cache-from: type=gha,scope=immich-aio-pg19-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=Intermediary Immich All-in-One PostgreSQL 14-18 to ${{ needs.resolve.outputs.pg_major }} upgrade container
+            org.opencontainers.image.version=${{ needs.resolve.outputs.immich_resolved_version || needs.resolve.outputs.immich_version }}-upgrade
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: upgrade-digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Create Multi-Arch Upgrade Manifest
+    needs: [resolve, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+
+    steps:
+      - name: Lowercase image repository name
+        id: repo
+        run: echo "name=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: upgrade-digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch upgrade manifest list
+        working-directory: /tmp/digests
+        run: |
+          IMAGE="${{ env.REGISTRY }}/${{ steps.repo.outputs.name }}"
+          PG_MAJOR="${{ needs.resolve.outputs.pg_major }}"
+          MAJOR_TAG="${{ needs.resolve.outputs.immich_major_tag }}"
+          RESOLVED_VER="${{ needs.resolve.outputs.immich_resolved_version }}"
+
+          TAGS=(-t "${IMAGE}:pg${PG_MAJOR}-upgrade")
+          if [[ -n "$MAJOR_TAG" ]]; then
+            TAGS+=(-t "${IMAGE}:${MAJOR_TAG}-upgrade")
+          fi
+          if [[ -n "$RESOLVED_VER" ]]; then
+            TAGS+=(-t "${IMAGE}:${RESOLVED_VER}-upgrade")
+          fi
+
+          DIGESTS=()
+          for f in *; do
+            DIGESTS+=("${IMAGE}@sha256:${f}")
+          done
+
+          docker buildx imagetools create "${TAGS[@]}" "${DIGESTS[@]}"
+          docker buildx imagetools inspect "${IMAGE}:pg${PG_MAJOR}-upgrade" || true

@@ -23,7 +23,7 @@ on:
       pg_major:
         description: "PostgreSQL major version"
         required: false
-        default: "17"
+        default: "19"
       vectorchord_version:
         description: "VectorChord release version (leave empty to auto-detect from immich-app/base-images)"
         required: false
@@ -83,7 +83,7 @@ jobs:
           IMMICH_ML_VER="${IMMICH_ML_VER:-${IMMICH_VER}}"
 
           PG_MAJOR="${{ github.event.inputs.pg_major }}"
-          PG_MAJOR="${PG_MAJOR:-17}"
+          PG_MAJOR="${PG_MAJOR:-19}"
 
           # Resolve exact upstream Immich semver from the image OCI annotation
           SERVER_RAW="$(docker buildx imagetools inspect "ghcr.io/immich-app/immich-server:${IMMICH_VER}" --raw)"
@@ -144,7 +144,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
           {
-            echo "### Resolved Upstream Versions"
+            echo "### Resolved Upstream Versions (PostgreSQL ${PG_MAJOR} Standard)"
             echo ""
             echo "| Component | Tag / Version | Digest |"
             echo "| --- | --- | --- |"
@@ -200,6 +200,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          target: standard
           platforms: ${{ matrix.platform }}
           pull: true
           no-cache: ${{ needs.resolve.outputs.no_cache == 'true' }}
@@ -211,11 +212,11 @@ jobs:
             VALKEY_VERSION=${{ env.VALKEY_VERSION }}
             PG_MAJOR=${{ needs.resolve.outputs.pg_major }}
             VECTORCHORD_VERSION=${{ needs.resolve.outputs.vectorchord_version }}
-          cache-from: type=gha,scope=immich-aio-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=immich-aio-${{ matrix.arch }}
+          cache-from: type=gha,scope=immich-aio-pg19-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=immich-aio-pg19-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.description=All-in-one Immich container (Server + ML + Valkey + PostgreSQL/VectorChord)
+            org.opencontainers.image.description=All-in-one Immich container (Server + ML + Valkey + PostgreSQL ${{ needs.resolve.outputs.pg_major }}/VectorChord)
             org.opencontainers.image.version=${{ needs.resolve.outputs.immich_resolved_version || needs.resolve.outputs.immich_version }}
             io.immich-aio.upstream-fingerprint=${{ needs.resolve.outputs.upstream_fingerprint }}
 

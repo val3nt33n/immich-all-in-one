@@ -45,7 +45,7 @@ export REDIS_PORT="${REDIS_PORT:-6379}"
 export IMMICH_PORT="${IMMICH_PORT:-2283}"
 export IMMICH_ML_PORT="${IMMICH_ML_PORT:-3003}"
 export DB_STORAGE_TYPE="${DB_STORAGE_TYPE:-SSD}"
-export PG_MAJOR="${PG_MAJOR:-17}"
+export PG_MAJOR="${PG_MAJOR:-19}"
 export PGDATA_ROOT="${PGDATA:-/var/lib/postgresql/data}"
 
 # Ensure default upstream service hostnames resolve locally inside the single container
@@ -60,7 +60,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Prepare PostgreSQL cluster (filesystem check, initdb, tuning config)
+# 2. Prepare PostgreSQL cluster (filesystem check, optional major upgrade, initdb)
 # ---------------------------------------------------------------------------
 fsdir="$PGDATA_ROOT"
 until [[ -d "$fsdir" ]]; do fsdir="$(dirname "$fsdir")"; done
@@ -79,33 +79,48 @@ case "$fstype" in
     ;;
 esac
 
-# Detect existing cluster layout (compatible with both plain PGDATA and Immich's PGDATA/$PG_MAJOR layout)
-if [[ -s "${PGDATA_ROOT}/PG_VERSION" ]]; then
+# Target cluster path: keep an existing PG_MAJOR cluster in place, otherwise use $PGDATA_ROOT/$PG_MAJOR
+if [[ -s "${PGDATA_ROOT}/PG_VERSION" && "$(tr -d '[:space:]' < "${PGDATA_ROOT}/PG_VERSION")" == "${PG_MAJOR}" ]]; then
   export PGDATA="${PGDATA_ROOT}"
 elif [[ -s "${PGDATA_ROOT}/${PG_MAJOR}/PG_VERSION" ]]; then
   export PGDATA="${PGDATA_ROOT}/${PG_MAJOR}"
 else
-  # Guard against accidentally initializing next to an existing cluster from a different PG major version
-  if [[ -d "${PGDATA_ROOT}" ]]; then
-    leftovers="$(find "${PGDATA_ROOT}" -mindepth 1 -maxdepth 1 ! -name lost+found ! -name "${PG_MAJOR}" -printf ' %f' 2>/dev/null || true)"
-    if [[ -n "$leftovers" ]]; then
-      die "${PGDATA_ROOT} has no PostgreSQL ${PG_MAJOR} cluster, but is not empty:${leftovers}. Check your volume mount or migrate your database first."
-    fi
-  fi
   export PGDATA="${PGDATA_ROOT}/${PG_MAJOR}"
+fi
+
+mkdir -p "${PGDATA_ROOT}" /var/run/postgresql /etc/postgresql /var/lib/valkey "${MACHINE_LEARNING_CACHE_FOLDER:-/cache}" /data
+chown postgres:postgres "${PGDATA_ROOT}" /var/run/postgresql
+chown -R valkey:valkey /var/lib/valkey
+
+# In the -upgrade image variant, automatically upgrade any older cluster (PG 14-18) into $PGDATA
+if [[ -x /usr/local/bin/major-upgrade.sh ]]; then
+  /usr/local/bin/major-upgrade.sh
+fi
+
+# Guard against silently creating an empty PG ${PG_MAJOR} cluster next to an un-upgraded older cluster
+if [[ ! -s "${PGDATA}/PG_VERSION" ]]; then
+  for candidate in "${PGDATA_ROOT}" "${PGDATA_ROOT}"/[0-9][0-9] /var/lib/postgresql/[0-9][0-9]/docker{,/[0-9][0-9]}; do
+    if [[ -s "${candidate}/PG_VERSION" ]]; then
+      found_ver="$(tr -d '[:space:]' < "${candidate}/PG_VERSION")"
+      die "Found PostgreSQL ${found_ver} data in ${candidate}, but this container runs PostgreSQL ${PG_MAJOR}. To upgrade in-place, temporarily run the intermediary ':v4-upgrade' image first, then switch back to ':latest'."
+    fi
+  done
+  leftovers="$(find "${PGDATA_ROOT}" -mindepth 1 -maxdepth 1 ! -name lost+found ! -name "${PG_MAJOR}" ! -name '*.bak' -printf ' %f' 2>/dev/null || true)"
+  if [[ -n "$leftovers" ]]; then
+    die "${PGDATA_ROOT} has no PostgreSQL ${PG_MAJOR} cluster, but is not empty:${leftovers}. Check your volume mount."
+  fi
 fi
 
 if [[ -s "${PGDATA}/PG_VERSION" ]]; then
   existing_ver="$(tr -d '[:space:]' < "${PGDATA}/PG_VERSION")"
   if [[ "$existing_ver" != "${PG_MAJOR}" ]]; then
-    die "Found PostgreSQL ${existing_ver} data in ${PGDATA}, but this container runs PostgreSQL ${PG_MAJOR}. Back up and migrate before upgrading."
+    die "Found PostgreSQL ${existing_ver} data in ${PGDATA}, but this container runs PostgreSQL ${PG_MAJOR}. Temporarily run the intermediary ':v4-upgrade' image first."
   fi
 fi
 
-mkdir -p "${PGDATA}" /var/run/postgresql /etc/postgresql /var/lib/valkey "${MACHINE_LEARNING_CACHE_FOLDER:-/cache}" /data
-chown -R postgres:postgres "${PGDATA_ROOT}" /var/run/postgresql
+mkdir -p "${PGDATA}"
+chown -R postgres:postgres "${PGDATA}" /var/run/postgresql
 chmod 700 "${PGDATA}"
-chown -R valkey:valkey /var/lib/valkey
 
 case "${DB_STORAGE_TYPE^^}" in
   SSD|HDD)
